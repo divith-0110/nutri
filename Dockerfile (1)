@@ -1,0 +1,201 @@
+# syntax=docker/dockerfile:1
+# NutriMate: the whole app in one file. Set GROQ_API_KEY in Render (never write it here).
+FROM python:3.12-slim
+ENV PYTHONUNBUFFERED=1
+WORKDIR /app
+RUN pip install --no-cache-dir "Flask>=3.0.0" "groq>=0.11.0" "python-dotenv>=1.0.1" "gunicorn>=22.0.0"
+
+# ---------- app.py ----------
+COPY <<"END_OF_FILE" /app/app.py
+import os, json, re, logging
+from flask import Flask, render_template, request, jsonify
+from dotenv import load_dotenv
+
+load_dotenv()
+app = Flask(__name__)
+app.config['MAX_CONTENT_LENGTH'] = 8 * 1024 * 1024
+GROQ_KEY = os.getenv('GROQ_API_KEY')
+# Text model for search, Q&A and meal plans. Vision model for food-image analysis.
+# Check https://console.groq.com/docs/models for currently available models.
+GROQ_MODEL = os.getenv('GROQ_MODEL', 'openai/gpt-oss-120b')
+GROQ_VISION_MODEL = os.getenv('GROQ_VISION_MODEL', 'qwen/qwen3.8-27b')
+
+NUTRIENT_KEYS = ['calories', 'protein', 'carbs', 'fat', 'fiber', 'sugar', 'sodium']
+
+def groq_client():
+    if not GROQ_KEY:
+        raise RuntimeError('Groq API key is missing. Add GROQ_API_KEY to your .env file.')
+    from groq import Groq  # imported lazily so the module can be loaded without the SDK/key
+    return Groq(api_key=GROQ_KEY)
+
+def clean_output(text):
+    # Some reasoning models (e.g. Qwen) may include <think>...</think> blocks; remove them.
+    return re.sub(r'<think>.*?</think>', '', text or '', flags=re.DOTALL).strip()
+
+def ask_model(instructions, prompt, json_mode=False):
+    messages = [
+        {'role': 'system', 'content': instructions},
+        {'role': 'user', 'content': prompt},
+    ]
+    client = groq_client()
+    try:
+        kwargs = {'response_format': {'type': 'json_object'}} if json_mode else {}
+        response = client.chat.completions.create(model=GROQ_MODEL, messages=messages, **kwargs)
+    except Exception:
+        if not json_mode:
+            raise
+        # Some models reject JSON mode; retry as plain text (parse_json_output handles the rest).
+        app.logger.warning('JSON mode failed, retrying without it', exc_info=True)
+        response = client.chat.completions.create(model=GROQ_MODEL, messages=messages)
+    return clean_output(response.choices[0].message.content)
+
+def explain_error(prefix, exc):
+    app.logger.error('%s', prefix, exc_info=exc)
+    detail = str(getattr(exc, 'message', '') or exc)[:300]
+    return f'{prefix} Details: {detail}'
+
+def parse_json_output(text):
+    text = text.strip()
+    if text.startswith('```'):
+        text = text.split('\n', 1)[-1].rsplit('```', 1)[0].strip()
+    return json.loads(text)
+
+@app.route('/')
+def index():
+    return render_template('index.html', groq_ready=bool(GROQ_KEY), usda_ready=False)
+
+@app.get('/api/search')
+def search():
+    query = (request.args.get('q') or '').strip()
+    if len(query) < 2:
+        return jsonify({'error': 'Enter at least 2 characters to search for a food.'}), 400
+    prompt = (f'Find up to 6 common foods matching: {query!r}. Return ONLY valid JSON as '
+              '{"foods":[{"name":"food name","brand":"","dataType":"AI estimate","per100g":'
+              '{"calories":0,"protein":0,"carbs":0,"fat":0,"fiber":0,"sugar":0,"sodium":0},'
+              '"source":"Groq AI estimate"}]}. Nutrition values are approximate estimates per 100 g '
+              'for a typical edible prepared food. Use numeric values only; do not make up brand-specific '
+              'values. Include sensible matches and mark source as Groq AI estimate.')
+    try:
+        raw = ask_model('You are a careful general food nutrition assistant. Provide plausible approximate nutrition estimates, never claim these are verified database facts. Return JSON only.', prompt, json_mode=True)
+        data = parse_json_output(raw)
+        foods = data.get('foods', [])[:6]
+        for food in foods:
+            food.setdefault('brand', '')
+            food.setdefault('dataType', 'AI estimate')
+            food.setdefault('source', 'Groq AI estimate')
+            per = food.setdefault('per100g', {})
+            for key in NUTRIENT_KEYS:
+                try: per[key] = max(0, float(per.get(key, 0) or 0))
+                except (TypeError, ValueError): per[key] = 0
+            food['name'] = str(food.get('name', 'Food'))
+        return jsonify({'foods': foods, 'notice': 'AI-estimated nutrition values per 100 g; not verified database values.'})
+    except RuntimeError as e: return jsonify({'error': str(e)}), 503
+    except Exception as e: return jsonify({'error': explain_error('Groq food search failed.', e)}), 502
+
+@app.post('/api/ask')
+def ask():
+    data = request.get_json(silent=True) or {}
+    question = (data.get('question') or '').strip()
+    foods = data.get('foods') or []
+    if not question: return jsonify({'error': 'Please enter a question.'}), 400
+    context = json.dumps(foods[:20], ensure_ascii=False)
+    instructions = ('You are NutriMate, a food nutrition and meal information assistant. Nutrition values in the user context are AI estimates, not verified facts. '
+                   'Do not overstate precision. State assumptions, use practical portions, and provide general educational information only. '
+                   'Do not diagnose, prescribe, or promise weight loss. For medical conditions, pregnancy, eating disorders, or highly restrictive diets, '
+                   'advise consulting a registered dietitian or clinician. Keep answers clear and structured.')
+    try: return jsonify({'answer': ask_model(instructions, f'Logged food context (estimated):\n{context}\n\nUser question: {question}')})
+    except RuntimeError as e: return jsonify({'error': str(e)}), 503
+    except Exception as e: return jsonify({'error': explain_error('Groq request failed.', e)}), 502
+
+@app.post('/api/meal-plan')
+def meal_plan():
+    data = request.get_json(silent=True) or {}
+    goal = data.get('goal', 'balanced eating')
+    calories = data.get('calories', 2000)
+    preferences = data.get('preferences', 'No preferences provided')
+    prompt = (f'Create a one-day sample meal plan for the general goal: {goal}. Approximate daily energy target: {calories} kcal. '
+              f'Food preferences: {preferences}. Provide breakfast, lunch, dinner and one snack, practical portions, and an explanation. '
+              'Nutrition estimates are approximate and generated by AI; do not imply verified totals. Calorie needs vary. This is not medical advice.')
+    try: return jsonify({'plan': ask_model('You are NutriMate, a careful general wellness meal-planning assistant. Avoid unsafe restrictive advice and disclose estimates.', prompt)})
+    except RuntimeError as e: return jsonify({'error': str(e)}), 503
+    except Exception as e: return jsonify({'error': explain_error('Groq request failed.', e)}), 502
+
+@app.post('/api/vision')
+def vision():
+    if not GROQ_KEY: return jsonify({'error': 'Groq API key is missing.'}), 503
+    if 'image' not in request.files: return jsonify({'error': 'Upload a food image first.'}), 400
+    image = request.files['image']
+    if not image.filename: return jsonify({'error': 'Choose an image file.'}), 400
+    if image.mimetype not in ('image/jpeg', 'image/png', 'image/webp'): return jsonify({'error': 'Use JPG, PNG or WEBP.'}), 400
+    import base64
+    encoded = base64.b64encode(image.read()).decode('utf-8')
+    try:
+        result = groq_client().chat.completions.create(model=GROQ_VISION_MODEL, messages=[{'role':'user','content':[
+            {'type':'text','text':'Identify visible food items and estimate likely portion sizes. If asked for nutrition, provide broad approximate estimates and explicitly state uncertainty. Do not claim exact values or identify ingredients that are not clearly visible.'},
+            {'type':'image_url','image_url':{'url':f'data:{image.mimetype};base64,{encoded}'}}]}])
+        return jsonify({'analysis': clean_output(result.choices[0].message.content)})
+    except Exception as e: return jsonify({'error': explain_error('Image analysis failed.', e)}), 502
+
+@app.errorhandler(413)
+def too_large(_): return jsonify({'error': 'Image is too large (maximum 8 MB).'}), 413
+
+if __name__ == '__main__':
+    app.run(debug=os.getenv('FLASK_DEBUG', 'false').lower() == 'true')
+END_OF_FILE
+
+# ---------- templates/index.html ----------
+COPY <<"END_OF_FILE" /app/templates/index.html
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>NutriMate | AI Food Nutrition Assistant</title><link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}"><script src="https://cdn.jsdelivr.net/npm/chart.js"></script></head>
+<body><header class="hero"><div class="wrap"><div class="brand">🥗 NutriMate</div><h1>Food nutrition, made easier.</h1><p>Search AI-estimated food nutrition and ask Groq AI for practical meal guidance.</p><div class="status"><span class="pill">Groq {{ 'configured' if groq_ready else 'API key needed' }}</span></div></div></header>
+<main class="wrap grid"><section class="panel"><h2>1. Find nutrition</h2><form id="searchForm"><label for="foodQuery">Food name</label><div class="inline"><input id="foodQuery" placeholder="e.g. cooked rice, banana, dosa" required><button>Search</button></div></form><div id="searchMessage" class="muted"></div><div id="results" class="results"></div><h3>Selected food / daily log</h3><div id="log" class="log empty">Add foods from search results to calculate totals.</div><div class="inline"><button id="clearLog" class="secondary" type="button">Clear log</button><button id="downloadLog" class="secondary" type="button">Export CSV</button></div></section>
+<section class="panel"><h2>2. Nutrition summary</h2><div class="kpis"><div><strong id="kCalories">0</strong><span>kcal</span></div><div><strong id="kProtein">0</strong><span>Protein (g)</span></div><div><strong id="kCarbs">0</strong><span>Carbs (g)</span></div><div><strong id="kFat">0</strong><span>Fat (g)</span></div></div><canvas id="nutriChart" aria-label="Nutrient chart"></canvas><p class="muted">Values are calculated from the AI-estimated nutrition per 100 g and entered grams.</p></section>
+<section class="panel wide"><h2>3. Ask NutriMate AI</h2><p class="muted">Ask about foods in your log, nutrient differences, or general meal information.</p><textarea id="question" rows="3" placeholder="Example: Suggest a balanced lunch using the foods in my log."></textarea><button id="askBtn">Ask AI</button><div id="aiAnswer" class="answer"></div></section>
+<section class="panel"><h2>4. AI meal plan</h2><label>Goal</label><select id="goal"><option>Balanced eating</option><option>Weight management</option><option>Muscle gain</option><option>Vegetarian balanced meals</option></select><label>Approximate daily calories (optional)</label><input id="calories" type="number" min="800" max="5000" value="2000"><label>Preferences / allergies</label><input id="preferences" placeholder="e.g. vegetarian, no peanuts"><button id="planBtn">Generate sample plan</button><div id="mealPlan" class="answer"></div></section>
+<section class="panel"><h2>5. Food image understanding</h2><p class="muted">AI identifies visible food and suggests search terms. Image-based portion estimates are uncertain.</p><form id="visionForm"><input type="file" id="foodImage" accept="image/png,image/jpeg,image/webp" required><button>Analyze image</button></form><div id="visionResult" class="answer"></div></section>
+<section class="panel wide disclaimer"><strong>Important:</strong> This is an educational prototype, not medical advice. Nutrition varies by recipe, preparation and serving size. AI-generated nutrition estimates may be inaccurate and do not replace verified nutrition data. For medical conditions, pregnancy, allergies, or specialized diets, consult a qualified healthcare professional or registered dietitian. Food image analysis is an estimate; verify items and quantities.</section></main><footer>Nutrition estimates and AI assistant: Groq API</footer><script src="{{ url_for('static', filename='app.js') }}"></script></body></html>
+END_OF_FILE
+
+# ---------- static/app.js ----------
+COPY <<"END_OF_FILE" /app/static/app.js
+const $=id=>document.getElementById(id);let foodLog=[];let chart;
+const fmt=n=>Number(n||0).toFixed(1);const nutrients=['calories','protein','carbs','fat','fiber'];
+async function api(url,opts={}){const r=await fetch(url,opts);const d=await r.json();if(!r.ok)throw Error(d.error||'Request failed');return d}
+function totals(){return foodLog.reduce((t,f)=>{nutrients.forEach(k=>t[k]+=(f.per100g[k]||0)*f.grams/100);return t},{calories:0,protein:0,carbs:0,fat:0,fiber:0})}
+function update(){const t=totals();$('kCalories').textContent=Math.round(t.calories);$('kProtein').textContent=fmt(t.protein);$('kCarbs').textContent=fmt(t.carbs);$('kFat').textContent=fmt(t.fat);$('log').classList.toggle('empty',!foodLog.length);$('log').innerHTML=foodLog.length?foodLog.map((f,i)=>`<div class="logrow"><span><b>${escapeHtml(f.name)}</b><br><small>${Math.round((f.per100g.calories||0)*f.grams/100)} kcal</small></span><label>g <input type="number" min="1" max="3000" value="${f.grams}" data-grams="${i}"></label><button class="secondary" data-remove="${i}">Remove</button></div>`).join(''):'Add foods from search results to calculate totals.';document.querySelectorAll('[data-grams]').forEach(el=>el.onchange=()=>{foodLog[+el.dataset.grams].grams=Math.max(1,+el.value||100);update()});document.querySelectorAll('[data-remove]').forEach(el=>el.onclick=()=>{foodLog.splice(+el.dataset.remove,1);update()});if(chart)chart.destroy();chart=new Chart($('nutriChart'),{type:'bar',data:{labels:['Protein (g)','Carbs (g)','Fat (g)','Fiber (g)'],datasets:[{label:'Logged total (g)',data:[t.protein,t.carbs,t.fat,t.fiber]}]},options:{responsive:true,plugins:{legend:{display:false}},scales:{y:{beginAtZero:true}}}})}
+function escapeHtml(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+
+/* Minimal, safe Markdown renderer for AI answers (escapes HTML first; supports headings, bold/italic, lists, tables, rules). */
+function mdInline(s){s=escapeHtml(s).replace(/\\([*_`|#~])/g,(m,c)=>'&#'+c.charCodeAt(0)+';');return s.replace(/`([^`]+)`/g,'<code>$1</code>').replace(/\*\*([^*]+?)\*\*/g,'<strong>$1</strong>').replace(/__([^_]+?)__/g,'<strong>$1</strong>').replace(/(^|[^*\w])\*(?!\s)([^*]+?)\*(?![*\w])/g,'$1<em>$2</em>')}
+function mdCells(line){return line.trim().replace(/^\|/,'').replace(/\|$/,'').split('|').map(c=>c.trim())}
+function md(text){const L=String(text||'').replace(/\r/g,'').split('\n');let out=[],i=0,para=[];
+const flush=()=>{if(para.length){out.push('<p>'+para.map(mdInline).join('<br>')+'</p>');para=[]}};
+while(i<L.length){const line=L[i];
+if(!line.trim()){flush();i++;continue}
+if(/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)){flush();out.push('<hr>');i++;continue}
+let m=line.match(/^\s*(#{1,6})\s+(.*)$/);if(m){flush();const lv=Math.min(6,m[1].length+2);out.push(`<h${lv}>${mdInline(m[2].replace(/\s*#+\s*$/,''))}</h${lv}>`);i++;continue}
+if(/^\s*\|/.test(line)&&i+1<L.length&&/^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(L[i+1])){flush();const head=mdCells(line);i+=2;const rows=[];while(i<L.length&&/^\s*\|/.test(L[i])){rows.push(mdCells(L[i]));i++}
+out.push('<div class="tablewrap"><table><thead><tr>'+head.map(c=>'<th>'+mdInline(c)+'</th>').join('')+'</tr></thead><tbody>'+rows.map(r=>'<tr>'+r.map(c=>'<td>'+mdInline(c)+'</td>').join('')+'</tr>').join('')+'</tbody></table></div>');continue}
+m=line.match(/^\s*([-*•]|\d+[.)])\s+(.*)$/);if(m){flush();const ordered=/\d/.test(m[1]);const items=[];while(i<L.length&&(m=L[i].match(/^\s*([-*•]|\d+[.)])\s+(.*)$/))&&/\d/.test(m[1])===ordered){items.push(m[2]);i++}
+const tag=ordered?'ol':'ul';out.push(`<${tag}>`+items.map(t=>'<li>'+mdInline(t)+'</li>').join('')+`</${tag}>`);continue}
+para.push(line.trim());i++}
+flush();return out.join('')}
+function showAI(el,text,isMd){el.classList.toggle('md',!!isMd);if(isMd)el.innerHTML=md(text);else el.textContent=text}
+$('searchForm').onsubmit=async e=>{e.preventDefault();$('results').innerHTML='';$('searchMessage').textContent='Estimating nutrition with Groq…';try{const d=await api('/api/search?q='+encodeURIComponent($('foodQuery').value));$('searchMessage').textContent=d.foods.length?`${d.foods.length} AI-estimated matches. Select the closest food.`:'No results found.';$('results').innerHTML=d.foods.map((f,i)=>`<div class="food"><div><h4>${escapeHtml(f.name)}</h4><small>${escapeHtml(f.brand||f.dataType)} · ${Math.round(f.per100g.calories)} kcal / 100 g</small></div><button data-add="${i}">Add</button></div>`).join('');document.querySelectorAll('[data-add]').forEach(b=>b.onclick=()=>{const f=d.foods[+b.dataset.add];foodLog.push({...f,grams:100});update()})}catch(err){$('searchMessage').textContent=err.message}};
+$('clearLog').onclick=()=>{foodLog=[];update()};$('downloadLog').onclick=()=>{const rows=[['Food','Grams','Calories','Protein_g','Carbs_g','Fat_g'],...foodLog.map(f=>[f.name,f.grams,...['calories','protein','carbs','fat'].map(k=>fmt(f.per100g[k]*f.grams/100))])];const csv=rows.map(r=>r.map(v=>'"'+String(v).replaceAll('"','""')+'"').join(',')).join('\n');const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([csv],{type:'text/csv'}));a.download='nutrition_log.csv';a.click();URL.revokeObjectURL(a.href)};
+$('askBtn').onclick=async()=>{const q=$('question').value.trim();if(!q)return;showAI($('aiAnswer'),'Thinking…',false);try{const d=await api('/api/ask',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({question:q,foods:foodLog.map(f=>({name:f.name,grams:f.grams,per100g:f.per100g}))})});showAI($('aiAnswer'),d.answer,true)}catch(e){showAI($('aiAnswer'),e.message,false)}};
+$('planBtn').onclick=async()=>{showAI($('mealPlan'),'Generating plan…',false);try{const d=await api('/api/meal-plan',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({goal:$('goal').value,calories:+$('calories').value,preferences:$('preferences').value})});showAI($('mealPlan'),d.plan,true)}catch(e){showAI($('mealPlan'),e.message,false)}};
+$('visionForm').onsubmit=async e=>{e.preventDefault();showAI($('visionResult'),'Analyzing image…',false);const fd=new FormData();fd.append('image',$('foodImage').files[0]);try{const d=await api('/api/vision',{method:'POST',body:fd});showAI($('visionResult'),d.analysis,true)}catch(err){showAI($('visionResult'),err.message,false)}};
+update();
+END_OF_FILE
+
+# ---------- static/style.css ----------
+COPY <<"END_OF_FILE" /app/static/style.css
+:root{--green:#176b4d;--deep:#0e3e2e;--bg:#f4f8f5;--card:#fff;--text:#172821;--muted:#65756c;--line:#dfe9e2}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif}.wrap{max-width:1180px;margin:auto;padding:0 22px}.hero{background:linear-gradient(120deg,var(--deep),#21805a);color:white;padding:36px 0 30px}.brand{font-weight:800;font-size:1.2rem}.hero h1{font-size:clamp(2rem,5vw,3.2rem);margin:12px 0 4px;line-height:1.1}.hero p{color:#d7eee1;margin:10px 0 16px}.status{display:flex;gap:8px;flex-wrap:wrap}.pill{border:1px solid #ffffff55;border-radius:99px;padding:4px 10px;font-size:.82rem}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px;padding-top:24px;padding-bottom:40px}.panel{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:22px;box-shadow:0 6px 22px #183a2510}.wide{grid-column:1/-1}h2{font-size:1.25rem;margin:0 0 14px}h3{font-size:1rem;margin:22px 0 8px}label{display:block;font-weight:650;font-size:.9rem;margin:12px 0 6px}input,select,textarea{width:100%;border:1px solid #cbd9cf;border-radius:10px;padding:11px 12px;font:inherit;background:white;color:var(--text)}textarea{resize:vertical}.inline{display:flex;gap:8px}.inline input{flex:1;min-width:0}button{background:var(--green);color:white;border:0;border-radius:10px;padding:11px 16px;font:inherit;font-weight:700;cursor:pointer;margin-top:10px}button:hover{filter:brightness(.94)}button.secondary{background:#eaf3ed;color:var(--deep)}.muted{color:var(--muted);font-size:.9rem}.results{display:grid;gap:9px;margin-top:12px}.food{border:1px solid var(--line);border-radius:12px;padding:12px;display:flex;align-items:center;justify-content:space-between;gap:12px}.food h4{margin:0;font-size:.95rem}.food small{display:block;color:var(--muted)}.food button{margin:0;white-space:nowrap}.log{display:grid;gap:8px}.logrow{display:flex;align-items:center;justify-content:space-between;gap:10px;border-bottom:1px solid var(--line);padding:8px 0}.logrow input{max-width:90px;padding:6px}.empty{color:var(--muted);font-size:.9rem}.kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}.kpis div{background:#edf6ef;border-radius:12px;padding:12px 8px;text-align:center}.kpis strong{display:block;font-size:1.35rem;color:var(--green)}.kpis span{font-size:.75rem;color:var(--muted)}canvas{max-height:260px;margin-top:16px}.answer{white-space:pre-wrap;background:#f6faf7;border:1px solid var(--line);border-radius:12px;padding:14px;margin-top:12px;min-height:12px}.answer:empty{display:none}.disclaimer{font-size:.9rem;background:#fffdf4;border-color:#f0e5bd}footer{text-align:center;color:var(--muted);padding:20px}@media(max-width:760px){.grid{grid-template-columns:1fr}.wide{grid-column:auto}.panel{padding:17px}.kpis strong{font-size:1.1rem}.inline{flex-wrap:wrap}.inline button{width:100%}}
+.answer.md{white-space:normal;line-height:1.6}.answer.md>:first-child{margin-top:0}.answer.md>:last-child{margin-bottom:0}.answer.md p{margin:.55em 0}.answer.md h3,.answer.md h4,.answer.md h5,.answer.md h6{margin:1.1em 0 .4em;color:var(--deep);line-height:1.25}.answer.md h3{font-size:1.1rem}.answer.md h4{font-size:1rem}.answer.md h5,.answer.md h6{font-size:.95rem}.answer.md ul,.answer.md ol{margin:.5em 0;padding-left:1.4em}.answer.md li{margin:.2em 0}.answer.md hr{border:0;border-top:1px solid var(--line);margin:1em 0}.answer.md code{background:#e6f0e9;border-radius:4px;padding:1px 5px;font-size:.9em}.tablewrap{overflow-x:auto;margin:.7em 0}.answer.md table{border-collapse:collapse;width:100%;font-size:.92rem;background:#fff;border:1px solid var(--line);border-radius:8px}.answer.md th,.answer.md td{border:1px solid var(--line);padding:7px 10px;text-align:left;vertical-align:top}.answer.md th{background:#e3f0e7;color:var(--deep);font-weight:700}.answer.md tbody tr:nth-child(even){background:#f6faf7}
+END_OF_FILE
+
+RUN useradd --create-home appuser
+USER appuser
+EXPOSE 10000
+CMD ["sh", "-c", "gunicorn app:app --bind 0.0.0.0:${PORT:-10000} --workers 2 --threads 4 --timeout 120"]
